@@ -2,35 +2,33 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Resume any [Claude Code](https://claude.com/claude-code) or [Codex](https://github.com/openai/codex) session in the current (or any) directory — "old conversation context, new working directory".
+Resume any [Claude Code](https://claude.com/claude-code) or [Codex](https://github.com/openai/codex) session in the current (or any) directory — "old conversation context, new working directory". Codex sessions are converted into Claude Code format on the way in.
 
 ---
 
-## Why
-
-Claude Code stores each session transcript **per working directory**:
-
-```
-~/.claude/projects/<escaped-cwd>/<session-id>.jsonl
-```
-
-`claude --resume <id>` only looks inside the folder for the **current** directory. A session created in directory `A` can't be resumed from directory `B` — the picker won't show it.
-
-The usual workaround is three fiddly steps: figure out the escaped folder name, copy the `.jsonl`, `cd` into the target, then `claude --resume <id>`. `cc-resume-here` collapses all of that into one interactive command — and also lets you pull a **Codex** session into Claude Code.
-
 ## What it does
 
-1. Opens straight on the session list. A button bar at the top shows both sources — press **Tab** to switch between **Claude Code** and **Codex** (the active one is highlighted); the list reloads in place.
-2. Scans the active source: `~/.claude/projects/*/` for Claude Code, `~/.codex/sessions/**/*.jsonl` for Codex.
-3. Pick a session interactively (`fzf` with a chat-style preview, or a numbered list fallback).
-4. **Fork / convert** the selected session into the target directory's Claude Code projects folder:
-   - **Claude Code source**: fresh session id, internal `cwd`/`gitBranch` rewritten, jsonl copied over.
-   - **Codex source**: the Codex transcript (`user_message` / `agent_message` records) is converted into Claude Code `user` / `assistant` records with a fresh session id, so it resumes inside Claude Code. Tool calls and reasoning are dropped — only the readable conversation is carried over.
-5. Launches `claude --resume <newId>` right there.
+A single interactive command that does one of two things depending on the source you pick:
 
-If a Claude Code session already belongs to the target directory, nothing is forked — it resumes the original id in place.
+- **Claude Code source** — fork a session from anywhere into the current directory and resume it there. Claude Code locks each session to the directory it was created in; this tool rewrites the internal `cwd` and writes the transcript into the target directory's projects folder with a fresh session id, so `claude --resume` finds it.
+- **Codex source** — **copy a Codex session into Claude Code**. The Codex transcript (`user_message` / `agent_message` records) is converted into Claude Code `user` / `assistant` records with a fresh session id, written into the target directory's projects folder, and resumed with `claude --resume`. You keep the readable conversation; tool calls and reasoning are not migrated.
 
-The **original session file is never touched** — this is a copy/fork (or format conversion), not a move.
+In both cases the **original session file is never touched** — it's a copy/fork, not a move.
+
+## The picker
+
+The tool opens straight on the session list. A button bar at the top shows both sources; the active one is highlighted in reverse video.
+
+| Key | Action |
+| --- | --- |
+| **Tab** | Switch source (Claude Code ⇄ Codex); list reloads in place. |
+| **↑ / ↓** | Move the selection (list mode) or scroll the preview (preview mode). |
+| **Space** | Enter preview mode (jumps to the newest message). |
+| **Esc** | Leave preview mode — or exit, if already in list mode. |
+| **Enter** | Fork / convert and resume. |
+| **PgUp / PgDn** | Jump the preview to the top / bottom. |
+
+The preview pane renders a chat-style view (colored `User` / `Assistant` headers, wrapped text, tool-call markers) for **both** sources. It defaults to the **newest** message in each session and stops at the bottom — no overscroll into blank space.
 
 ## Requirements
 
@@ -39,7 +37,7 @@ The **original session file is never touched** — this is a copy/fork (or forma
 - *Optional:* [`fzf`](https://github.com/junegunn/fzf) for the fuzzy picker with live preview.
 - *Optional:* `python3` for the conversation-style preview inside `fzf`.
 
-Without `fzf`, a numbered text list is used (Claude Code source only).
+Without `fzf`, a numbered text list is used (Claude Code source only — Codex requires `fzf`).
 
 ## Install
 
@@ -70,13 +68,13 @@ cc-resume-here [targetDir] [options] [-- claudeArgs...]
 
 | Option | Description |
 | --- | --- |
-| `targetDir` | Directory to fork/resume into. Defaults to the current directory. |
+| `targetDir` | Directory to fork/convert into. Defaults to the current directory. |
 | `-n`, `--dry-run` | Write the forked/converted `.jsonl` and print the command, but don't launch `claude`. |
 | `-h`, `--help` | Show help. |
 
 ### Examples
 
-Resume a session into the current directory:
+Resume a Claude Code session in the current directory:
 
 ```bash
 cd ~/projects/my-app
@@ -87,6 +85,15 @@ Fork into a specific directory:
 
 ```bash
 cc-resume-here ~/projects/other-repo
+```
+
+**Copy a Codex session into Claude Code** (run from where you want to resume it, press Tab in the picker to switch to Codex, select a session, Enter):
+
+```bash
+cd ~/projects/my-app
+cc-resume-here
+# → Tab → Codex → pick a session → Enter
+# → claude --resume <newId>   (the Codex conversation is now a Claude Code session)
 ```
 
 Preview the conversion without launching:
@@ -111,28 +118,17 @@ cc-resume-here . -- --model sonnet
 # → claude --resume <newId> --model sonnet
 ```
 
-## The picker (fzf)
+## How it works
 
-A full-width session list — time, title, original directory, line count — sorted most-recent-first, with a conversation-style preview pane below it.
+### Claude Code source → fork
 
-- **Tab** — switch source (Claude Code ⇄ Codex); the active source is highlighted in the top bar.
-- **↑ / ↓** — move the selection (list mode) or scroll the preview (preview mode).
-- **Space** — enter preview mode (jumps to the newest message).
-- **Esc** — leave preview mode (or exit, if already in list mode).
-- **Enter** — fork/convert and resume.
-- **PgUp / PgDn** — page the preview to top / bottom.
-
-The preview defaults to the **newest** message in each session and stops at the bottom (no overscroll into blank space).
-
-## How forking works
-
-For a **Claude Code** source, each JSON line is rewritten:
+For each JSON line in the source transcript:
 
 - `cwd` → the target directory
 - `sessionId` → a fresh UUID
-- `gitBranch` → the target directory's current branch (or removed if not a git repo)
+- `gitBranch` → the target directory's current branch (or the field is removed if it isn't a git repo)
 
-The message chain (`uuid` / `parentUuid`) is preserved. Output:
+The message chain (`uuid` / `parentUuid`) is preserved unchanged. Output:
 
 ```
 ~/.claude/projects/<escaped-targetDir>/<newId>.jsonl
@@ -140,7 +136,18 @@ The message chain (`uuid` / `parentUuid`) is preserved. Output:
 
 Directory-name escaping matches Claude Code exactly: every non-alphanumeric character becomes `-`.
 
-For a **Codex** source, only `event_msg` records with `payload.type` `user_message` or `agent_message` are carried over — each becomes a Claude Code `user` / `assistant` record on a fresh uuid chain. Reasoning, tool calls, and turn-context metadata are dropped.
+**Shortcut:** if the selected session already belongs to the target directory, nothing is forked — it resumes the original id in place.
+
+### Codex source → convert into Claude Code
+
+Codex stores sessions under `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. Each line is `{timestamp, type, payload}`. The tool walks those lines and, for every `event_msg` record whose `payload.type` is `user_message` or `agent_message`, emits a Claude Code record:
+
+- `type` = `user` or `assistant` (mapped from `user_message` / `agent_message`)
+- `message.content` = `[{type:"text", text: payload.message}]`
+- a fresh `uuid` and `parentUuid` chaining the messages
+- `cwd` = target directory, `sessionId` = fresh UUID, `gitBranch` = target's branch
+
+Reasoning, tool calls, turn-context, and other Codex-specific records are dropped — the goal is a readable, resumable conversation, not a byte-faithful migration. The result is written to the same place a Claude Code fork would go, so `claude --resume <newId>` picks it up like any native session.
 
 ## Limitations
 
