@@ -395,9 +395,11 @@ async function pickWithFzf(sessions) {
   const preview = `python3 '${tmpPy}' {3} ${xf} ${pf}`;
   // Both modes keep the preview bordered at the SAME size (rounded ⇄ bold), so
   // the window height never changes — maxScroll stays valid and the layout
-  // doesn't reflow when focus moves. Bold border = preview focused.
-  const PV_ON = 'change-preview-window(down,65%,border-bold)';
-  const PV_OFF = 'change-preview-window(down,65%,border-rounded)';
+  // doesn't reflow when focus moves. Bold border = preview focused. `follow`
+  // pins each freshly rendered preview to the bottom (the newest message), so
+  // browsing the list always shows the latest conversation, not the oldest.
+  const PV_ON = 'change-preview-window(down,65%,border-bold,follow)';
+  const PV_OFF = 'change-preview-window(down,65%,border-rounded,follow)';
   const LABEL_ON = 'change-preview-label( Preview · ↑/↓ scroll · Esc: back )';
   const LABEL_OFF = 'change-preview-label()';
   // transform: uses ':' form (not '(...)') so parentheses/braces inside the
@@ -422,8 +424,9 @@ async function pickWithFzf(sessions) {
       '--preview',
       preview,
       // Preview stays bordered in both modes (rounded when idle, bold when
-      // focused) so its height — and thus maxScroll — never changes.
-      '--preview-window=down:65%:border-rounded',
+      // focused) so its height — and thus maxScroll — never changes. `follow`
+      // pins it to the bottom on render so the newest message shows by default.
+      '--preview-window=down:65%:border-rounded:follow',
       '--list-border=rounded',
       '--list-label= Sessions ',
       '--no-border',
