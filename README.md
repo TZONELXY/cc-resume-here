@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Fork any [Claude Code](https://claude.com/claude-code) session into the current (or any) directory and resume it there — "old conversation context, new working directory".
+Resume any [Claude Code](https://claude.com/claude-code) or [Codex](https://github.com/openai/codex) session in the current (or any) directory — "old conversation context, new working directory".
 
 ---
 
@@ -14,47 +14,41 @@ Claude Code stores each session transcript **per working directory**:
 ~/.claude/projects/<escaped-cwd>/<session-id>.jsonl
 ```
 
-`claude --resume <id>` only looks inside the folder that corresponds to the **current** directory. So a session created in directory `A` cannot be resumed from directory `B` — the picker simply won't show it.
+`claude --resume <id>` only looks inside the folder for the **current** directory. A session created in directory `A` can't be resumed from directory `B` — the picker won't show it.
 
-The usual workaround is three fiddly, error-prone steps:
-
-1. Figure out the escaped folder name and copy the `.jsonl`.
-2. `cd` into the target directory.
-3. `claude --resume <id>`.
-
-`cc-resume-here` collapses all three into a single interactive command.
+The usual workaround is three fiddly steps: figure out the escaped folder name, copy the `.jsonl`, `cd` into the target, then `claude --resume <id>`. `cc-resume-here` collapses all of that into one interactive command — and also lets you pull a **Codex** session into Claude Code.
 
 ## What it does
 
-1. Opens the session list directly (default source: **Claude Code**). The source picker is a button bar at the top of the list — press **Tab** to switch between **Claude Code** and **Codex**; the list reloads in place.
-2. Scans sessions from the active source (`~/.claude/projects/*/` for Claude Code, `~/.codex/sessions/**/*.jsonl` for Codex).
-3. Lets you pick one interactively (via `fzf`, with a chat-style preview; falls back to a numbered list — Claude Code only).
-4. **Forks / converts** the selected session into the target directory's Claude Code projects folder:
-   - **Claude Code source**: generates a fresh session id, rewrites the internal `cwd` (and `gitBranch`), writes the jsonl there.
-   - **Codex source**: converts the Codex transcript (`user_message` / `agent_message` records) into Claude Code `user` / `assistant` records with a fresh session id, so it can be resumed inside Claude Code. Tool calls and reasoning are dropped — only the readable conversation is carried over.
+1. Opens straight on the session list. A button bar at the top shows both sources — press **Tab** to switch between **Claude Code** and **Codex** (the active one is highlighted); the list reloads in place.
+2. Scans the active source: `~/.claude/projects/*/` for Claude Code, `~/.codex/sessions/**/*.jsonl` for Codex.
+3. Pick a session interactively (`fzf` with a chat-style preview, or a numbered list fallback).
+4. **Fork / convert** the selected session into the target directory's Claude Code projects folder:
+   - **Claude Code source**: fresh session id, internal `cwd`/`gitBranch` rewritten, jsonl copied over.
+   - **Codex source**: the Codex transcript (`user_message` / `agent_message` records) is converted into Claude Code `user` / `assistant` records with a fresh session id, so it resumes inside Claude Code. Tool calls and reasoning are dropped — only the readable conversation is carried over.
 5. Launches `claude --resume <newId>` right there.
 
-If a Claude Code session already belongs to the target directory, there's nothing to fork — it resumes the original session in place (`claude --resume <originalId>`), no copy made.
+If a Claude Code session already belongs to the target directory, nothing is forked — it resumes the original id in place.
 
-The **original session file is never touched** — this is a copy/fork (or format conversion), not a move. Your source session stays fully usable.
+The **original session file is never touched** — this is a copy/fork (or format conversion), not a move.
 
 ## Requirements
 
-- **Node.js** ≥ 16 (uses only built-in modules, zero runtime dependencies).
-- **Claude Code** installed and on your `PATH` (the `claude` command).
-- *Optional:* [`fzf`](https://github.com/junegunn/fzf) for the fuzzy picker with live preview. Without it, a numbered text list is used.
-- *Optional:* `python3` to render the conversation-style preview inside `fzf`.
+- **Node.js** ≥ 16 (zero runtime dependencies — only built-in modules).
+- **Claude Code** on your `PATH` (the `claude` command).
+- *Optional:* [`fzf`](https://github.com/junegunn/fzf) for the fuzzy picker with live preview.
+- *Optional:* `python3` for the conversation-style preview inside `fzf`.
+
+Without `fzf`, a numbered text list is used (Claude Code source only).
 
 ## Install
-
-Clone the repo, make the script executable, and symlink it onto your `PATH`:
 
 ```bash
 git clone https://github.com/TZONELXY/cc-resume-here.git
 cd cc-resume-here
 chmod +x cc-resume-here.mjs
 
-# ~/.local/bin is on most macOS/Linux PATHs and needs no sudo
+# ~/.local/bin is on most PATHs and needs no sudo
 mkdir -p ~/.local/bin
 ln -sf "$PWD/cc-resume-here.mjs" ~/.local/bin/cc-resume-here
 ```
@@ -66,7 +60,7 @@ which cc-resume-here
 cc-resume-here --help
 ```
 
-> The symlink points at the source file, so any edit to `cc-resume-here.mjs` takes effect immediately — no reinstall needed. Don't move/rename the cloned directory, or the symlink breaks (just re-run the `ln -sf` line if it does).
+The symlink points at the source file, so edits take effect immediately — no reinstall. If you move/rename the cloned directory, just re-run the `ln -sf` line.
 
 ## Usage
 
@@ -76,13 +70,13 @@ cc-resume-here [targetDir] [options] [-- claudeArgs...]
 
 | Option | Description |
 | --- | --- |
-| `targetDir` | Directory to fork the session into. Defaults to the current directory. |
-| `-n`, `--dry-run` | Write the forked `.jsonl` and print the command, but don't launch `claude`. |
+| `targetDir` | Directory to fork/resume into. Defaults to the current directory. |
+| `-n`, `--dry-run` | Write the forked/converted `.jsonl` and print the command, but don't launch `claude`. |
 | `-h`, `--help` | Show help. |
 
 ### Examples
 
-Fork a session into the **current** directory and resume:
+Resume a session into the current directory:
 
 ```bash
 cd ~/projects/my-app
@@ -95,7 +89,7 @@ Fork into a specific directory:
 cc-resume-here ~/projects/other-repo
 ```
 
-Preview without launching:
+Preview the conversion without launching:
 
 ```bash
 cc-resume-here --dry-run
@@ -103,45 +97,56 @@ cc-resume-here --dry-run
 
 ### Passing arguments to `claude`
 
-Any flag `cc-resume-here` doesn't recognize is **forwarded** to the launched `claude --resume` command. For example, to auto-approve permissions:
+Any unrecognized flag is forwarded to the launched `claude --resume`:
 
 ```bash
 cc-resume-here --dangerously-skip-permissions
-# launches: claude --resume <newId> --dangerously-skip-permissions
+# → claude --resume <newId> --dangerously-skip-permissions
 ```
 
-For flags that take a **value**, put them after `--` so they're not mistaken for `targetDir`:
+For value-taking flags, put them after `--` so they aren't mistaken for `targetDir`:
 
 ```bash
 cc-resume-here . -- --model sonnet
-# launches: claude --resume <newId> --model sonnet
+# → claude --resume <newId> --model sonnet
 ```
 
-## The picker
+## The picker (fzf)
 
-- **With `fzf`:** a full-width list of sessions (time, title, original directory, line count), sorted most-recent-first, with a conversation-style preview pane that mimics the Claude Code UI (colored `User` / `Assistant` headers, wrapped text, tool-call markers).
-- **Without `fzf`:** a numbered list (up to the 200 most recent sessions); type a number to select.
+A full-width session list — time, title, original directory, line count — sorted most-recent-first, with a conversation-style preview pane below it.
+
+- **Tab** — switch source (Claude Code ⇄ Codex); the active source is highlighted in the top bar.
+- **↑ / ↓** — move the selection (list mode) or scroll the preview (preview mode).
+- **Space** — enter preview mode (jumps to the newest message).
+- **Esc** — leave preview mode (or exit, if already in list mode).
+- **Enter** — fork/convert and resume.
+- **PgUp / PgDn** — page the preview to top / bottom.
+
+The preview defaults to the **newest** message in each session and stops at the bottom (no overscroll into blank space).
 
 ## How forking works
 
-For the selected `.jsonl`, the tool reads it fully, then rewrites each JSON line:
+For a **Claude Code** source, each JSON line is rewritten:
 
 - `cwd` → the target directory
-- `sessionId` → a freshly generated UUID
-- `gitBranch` → the target directory's current branch (or the field is removed if it isn't a git repo)
+- `sessionId` → a fresh UUID
+- `gitBranch` → the target directory's current branch (or removed if not a git repo)
 
-The message chain (`uuid` / `parentUuid`) is preserved unchanged, so the conversation history stays intact. The result is written to:
+The message chain (`uuid` / `parentUuid`) is preserved. Output:
 
 ```
 ~/.claude/projects/<escaped-targetDir>/<newId>.jsonl
 ```
 
-The directory-name escaping matches Claude Code exactly: every non-alphanumeric character becomes `-`.
+Directory-name escaping matches Claude Code exactly: every non-alphanumeric character becomes `-`.
+
+For a **Codex** source, only `event_msg` records with `payload.type` `user_message` or `agent_message` are carried over — each becomes a Claude Code `user` / `assistant` record on a fresh uuid chain. Reasoning, tool calls, and turn-context metadata are dropped.
 
 ## Limitations
 
-- **Claude Code only.** The tool hardcodes the `~/.claude/projects` layout, the `.jsonl` schema, and the `claude --resume` command. It does not work with other agents (e.g. Codex stores sessions differently).
-- It does not manage, archive, search, or delete sessions — it only forks-and-resumes.
+- Codex → Claude Code conversion keeps the **readable conversation only**. Tool calls, reasoning, and other Codex-specific records are not migrated.
+- The numbered-list fallback (no `fzf`) is Claude Code only.
+- The tool does not manage, archive, search, or delete sessions — it only forks/converts-and-resumes.
 
 ## Uninstall
 
@@ -149,7 +154,7 @@ The directory-name escaping matches Claude Code exactly: every non-alphanumeric 
 rm ~/.local/bin/cc-resume-here
 ```
 
-(Optionally delete the cloned repo and the cached preview script at `~/.cc-resume-here-preview.py`.)
+Optionally delete the cloned repo and the cached preview script at `~/.cc-resume-here-preview.py`.
 
 ## License
 
