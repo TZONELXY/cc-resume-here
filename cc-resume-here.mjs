@@ -34,7 +34,7 @@ function escapeDir(dir) {
 }
 
 function parseArgs(argv) {
-  const args = { targetDir: null, dryRun: false, help: false, claudeArgs: [] };
+  const args = { targetDir: null, dryRun: false, help: false, list: false, claudeArgs: [] };
   const positional = [];
   let passthrough = false;
   for (const a of argv) {
@@ -47,6 +47,7 @@ function parseArgs(argv) {
     if (a === '--') passthrough = true;
     else if (a === '-h' || a === '--help') args.help = true;
     else if (a === '-n' || a === '--dry-run') args.dryRun = true;
+    else if (a === '--list') args.list = true;
     else if (a.startsWith('-')) {
       // Unknown flag → forward to claude (e.g. --dangerously-skip-permissions).
       args.claudeArgs.push(a);
@@ -384,63 +385,10 @@ function convertCodexToCC(srcFile, targetDir, newId, newBranch) {
   return destFile;
 }
 
-// First-screen source picker: "Claude Code" vs "Codex". Tab cycles focus,
-// Space (or Enter) confirms. Falls back to a numbered prompt when fzf is
-// unavailable.
-async function pickMode() {
-  const options = [
-    { key: 'claude', label: 'Claude Code' },
-    { key: 'codex', label: 'Codex' },
-  ];
-  if (!hasBin('fzf')) {
-    console.error('\nSelect source:');
-    options.forEach((o, i) => console.error(`  ${i + 1}. ${o.label}`));
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    return new Promise((resolve) => {
-      rl.question('\nEnter number (blank=Claude Code): ', (ans) => {
-        rl.close();
-        const n = parseInt(ans.trim(), 10);
-        if (Number.isNaN(n) || n < 1 || n > options.length) return resolve('claude');
-        resolve(options[n - 1].key);
-      });
-    });
-  }
-  const r = spawn(
-    'fzf',
-    [
-      '--header=Select source · Tab: switch · Space/Enter: select',
-      '--layout=reverse',
-      '--prompt=source> ',
-      '--no-border',
-      // Tab moves down, Shift-Tab moves up; Space accepts (like Enter).
-      '--bind=tab:down',
-      '--bind=btab:up',
-      '--bind=space:accept',
-    ],
-    { stdio: ['pipe', 'pipe', 'inherit'] }
-  );
-  r.stdin.write(options.map((o) => o.label).join('\n'));
-  r.stdin.end();
-  return new Promise((resolve) => {
-    let out = '';
-    r.stdout.on('data', (d) => (out += d.toString()));
-    r.on('close', () => {
-      const sel = out.split('\n').filter(Boolean)[0];
-      const found = options.find((o) => o.label === sel);
-      resolve(found ? found.key : 'claude');
-    });
-  });
-}
-
-async function pickWithFzf(sessions) {
-  // We pre-align the visible columns into ONE display field (field 1) using
-  // display-width-aware padding, so CJK/emoji titles stay aligned. id and file
-  // ride along in hidden fields 2 and 3. fzf shows only field 1; preview uses {3}.
+// Format one session as a single fzf list line: "disp\tid\tfile". The visible
+// field (disp) is column-aligned with CJK-aware padding so titles line up.
+function formatSessionLine(s, termW) {
   const TAB = '\t';
-  // Stretch the columns to fill the full terminal width so the list spans the
-  // same width as the preview below it (no empty right half). Time and lines
-  // are fixed-width; title and cwd split the remaining space.
-  const termW = process.stdout.columns || 100;
   const timeW = 16; // "YYYY-MM-DD HH:MM"
   const linesW = 11; // "%5d lines"
   const gaps = 2 + 2 + 2; // three "  " separators
@@ -448,14 +396,45 @@ async function pickWithFzf(sessions) {
   const avail = Math.max(40, termW - timeW - linesW - gaps - margin);
   const W_CWD = Math.max(18, Math.floor(avail * 0.42));
   const W_TITLE = Math.max(18, avail - W_CWD);
-  const lines = sessions.map((s) => {
-    const disp =
-      `${formatTime(s.mtimeMs)}  ` +
-      `${padDisp(s.title, W_TITLE)}  ` +
-      `${padDisp(s.origCwd, W_CWD)}  ` +
-      `${String(s.lineCount).padStart(5)} lines`;
-    return [disp, s.id, s.file].join(TAB);
-  });
+  const disp =
+    `${formatTime(s.mtimeMs)}  ` +
+    `${padDisp(s.title, W_TITLE)}  ` +
+    `${padDisp(s.origCwd, W_CWD)}  ` +
+    `${String(s.lineCount).padStart(5)} lines`;
+  return [disp, s.id, s.file].join(TAB);
+}
+
+// `--list` subcommand: read the source from the state file and print the
+// matching session list to stdout (consumed by fzf's reload action). Lets the
+// Tab key switch sources and refresh the list without leaving fzf.
+async function runList() {
+  const sf = process.env.CC_RH_SOURCE_FILE;
+  let source = 'claude';
+  if (sf) {
+    try {
+      source = readFileSync(sf, 'utf8').trim() || 'claude';
+    } catch {}
+  }
+  const termW = parseInt(process.env.CC_RH_TERMW || '', 10) || process.stdout.columns || 100;
+  const sessions = source === 'codex' ? await scanAllCodexSessions() : await scanAllSessions();
+  const lines = sessions.map((s) => formatSessionLine(s, termW));
+  process.stdout.write(lines.join('\n') + (lines.length ? '\n' : ''));
+}
+
+async function pickWithFzf() {
+  // We pre-align the visible columns into ONE display field (field 1) using
+  // display-width-aware padding, so CJK/emoji titles stay aligned. id and file
+  // ride along in hidden fields 2 and 3. fzf shows only field 1; preview uses {3}.
+  const TAB = '\t';
+  const termW = process.stdout.columns || 100;
+
+  // Source picker state. A tiny state file holds the current source
+  // ("claude" | "codex"); Tab toggles it and reloads the list via the --list
+  // subcommand (which reads the same file). Default is Claude Code.
+  const sourceFile = join(tmpdir(), `cc-rh-source-${process.pid}`);
+  writeFileSync(sourceFile, 'claude', 'utf8');
+  const initialSessions = await scanAllSessions();
+  const initialLines = initialSessions.map((s) => formatSessionLine(s, termW));
   // Write the python preview script to a temp file once. This sidesteps all the
   // quoting hell of embedding python inside a double-quoted `python3 -c "..."`
   // inside an fzf --preview string. fzf substitutes {6} with the file path
@@ -615,8 +594,20 @@ async function pickWithFzf(sessions) {
   // emitted action string don't confuse fzf's bracket matching.
   const down = `[ -f ${mf} ] && { p=$(cat ${pf} 2>/dev/null||echo 0); m=$(cat ${xf} 2>/dev/null||echo 0); if [ "$p" -lt "$m" ]; then echo $((p+1)) > ${pf}; echo preview-down; else echo ignore; fi; } || echo down`;
   const up = `[ -f ${mf} ] && { p=$(cat ${pf} 2>/dev/null||echo 0); if [ "$p" -gt 0 ]; then echo $((p-1)) > ${pf}; echo preview-up; else echo ignore; fi; } || echo up`;
+  // Tab toggles the source: flip the state file, then swap the header/prompt
+  // and reload the list from the --list subcommand (which reads that file).
+  // fzf has no real "button bar"; the header line stands in for it, with ▶
+  // marking the active source. Single-line header (labels + key hints) so
+  // change-header can replace it atomically without multi-line parsing.
+  const sf = `"${sourceFile}"`;
+  const scriptPath = process.argv[1];
+  const HINT = 'Tab: switch source · Space: preview mode · ↑/↓: move / scroll · Esc: back / exit · Enter: fork';
+  const HDR_CLAUDE = `  ▶ Claude Code      Codex    ·  ${HINT}`;
+  const HDR_CODEX = `    Claude Code    ▶ Codex    ·  ${HINT}`;
+  const tab = `cur=$(cat ${sf} 2>/dev/null||echo claude); if [ "$cur" = "claude" ]; then echo codex > ${sf}; echo "change-header(${HDR_CODEX})+change-prompt(codex> )+reload(node \\"${scriptPath}\\" --list)"; else echo claude > ${sf}; echo "change-header(${HDR_CLAUDE})+change-prompt(claude> )+reload(node \\"${scriptPath}\\" --list)"; fi`;
   const binds = [
     `--bind=start:execute-silent(rm -f ${mf}; echo 0 > ${pf})`,
+    `--bind=tab:transform:${tab}`,
     `--bind=space:execute-silent(touch ${mf}; cp ${xf} ${pf} 2>/dev/null)+${PV_ON}+${LABEL_ON}+preview-bottom`,
     `--bind=esc:transform:[ -f ${mf} ] && { rm -f ${mf}; echo '${PV_OFF}+${LABEL_OFF}'; } || echo abort`,
     `--bind=up:transform:${up}`,
@@ -629,7 +620,7 @@ async function pickWithFzf(sessions) {
     [
       `--delimiter=${TAB}`,
       '--with-nth=1',
-      '--header=Space: preview mode · ↑/↓: move / scroll · Esc: back / exit · Enter: fork',
+      `--header=${HDR_CLAUDE}`,
       '--preview',
       preview,
       // Preview stays bordered in both modes (rounded when idle, bold when
@@ -640,27 +631,43 @@ async function pickWithFzf(sessions) {
       '--list-label= Sessions ',
       '--no-border',
       '--layout=reverse',
-      '--prompt=session> ',
+      '--prompt=claude> ',
       ...binds,
     ],
-    { stdio: ['pipe', 'pipe', 'inherit'] }
+    {
+      stdio: ['pipe', 'pipe', 'inherit'],
+      env: {
+        ...process.env,
+        CC_RH_SOURCE_FILE: sourceFile,
+        CC_RH_SCRIPT: scriptPath,
+        CC_RH_TERMW: String(termW),
+      },
+    }
   );
-  r.stdin.write(lines.join('\n'));
+  r.stdin.write(initialLines.join('\n'));
   r.stdin.end();
   return new Promise((resolve) => {
     let out = '';
     r.stdout.on('data', (d) => (out += d.toString()));
     r.on('close', (code) => {
+      let source = 'claude';
+      try {
+        source = readFileSync(sourceFile, 'utf8').trim() || 'claude';
+      } catch {}
       try {
         rmSync(modeFile, { force: true });
         rmSync(posFile, { force: true });
         rmSync(maxFile, { force: true });
+        rmSync(sourceFile, { force: true });
       } catch {}
       if (code !== 0 || !out.trim()) return resolve(null);
       const sel = out.split('\n').filter(Boolean)[0];
       const fields = sel.split(TAB);
-      const id = fields[1];
-      resolve(sessions.find((s) => s.id === id) || null);
+      const file = fields[2];
+      // Re-scan the picked file to rebuild a session object (the in-memory list
+      // may have been replaced by a source switch via reload).
+      const sess = source === 'codex' ? scanCodexSession(file) : scanSession(file);
+      resolve(sess ? { ...sess, source } : null);
     });
   });
 }
@@ -742,6 +749,10 @@ async function main() {
     printHelp();
     return;
   }
+  if (args.list) {
+    await runList();
+    return;
+  }
 
   const targetDir = resolve(args.targetDir);
   if (!existsSync(targetDir) || !statSync(targetDir).isDirectory()) {
@@ -751,27 +762,16 @@ async function main() {
 
   console.error(`Target directory: ${targetDir}`);
 
-  const mode = await pickMode();
-  const isCodex = mode === 'codex';
-
-  if (isCodex) {
-    console.error(`Scanning ${CODEX_SESSIONS_ROOT} for Codex sessions ...`);
-  } else {
-    console.error(`Scanning ${PROJECTS_ROOT} for sessions ...`);
-  }
-  const sessions = isCodex ? await scanAllCodexSessions() : await scanAllSessions();
-  if (sessions.length === 0) {
-    console.error(isCodex ? 'No Codex sessions found under ~/.codex/sessions/' : 'No sessions found under ~/.claude/projects/');
-    process.exit(1);
-  }
-  console.error(`Found ${sessions.length} session(s).`);
-
-  const picked = hasBin('fzf') ? await pickWithFzf(sessions) : await pickWithNumbers(sessions);
+  // fzf path: pickWithFzf manages the source toggle itself (Tab to switch
+  // between Claude Code and Codex inside the same UI). Numbered-list fallback
+  // is Claude Code only.
+  const picked = hasBin('fzf') ? await pickWithFzf() : await pickWithNumbers(await scanAllSessions());
   if (!picked) {
     console.error('Cancelled.');
     return;
   }
 
+  const isCodex = picked.source === 'codex';
   let resumeId;
   if (isCodex) {
     // Codex sessions always need conversion into the CC projects folder.

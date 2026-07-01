@@ -26,9 +26,9 @@ Claude Code 把每个会话记录**按工作目录隔离**存放：
 
 ## 它做了什么
 
-1. **选择来源** —— 顶部选择器提供 **Claude Code** 与 **Codex** 两个源（Tab 切换、Space/Enter 确认）；
-2. 扫描所选来源的会话（Claude Code 在 `~/.claude/projects/*/`，Codex 在 `~/.codex/sessions/**/*.jsonl`）；
-3. 交互式选择一个（优先用 `fzf`，带对话风格预览；缺失时回退到编号列表）；
+1. 直接打开会话列表（默认源为 **Claude Code**）。源选择是列表顶部的按钮栏——按 **Tab** 在 **Claude Code** 与 **Codex** 间切换，列表原地刷新；
+2. 扫描当前源的会话（Claude Code 在 `~/.claude/projects/*/`，Codex 在 `~/.codex/sessions/**/*.jsonl`）；
+3. 交互式选择一个（优先用 `fzf`，带对话风格预览；缺失时回退到编号列表——仅 Claude Code）；
 4. **Fork / 转换** 选中的会话到目标目录的 Claude Code projects 文件夹：
    - **Claude Code 源**：生成新的 session id，改写内部 `cwd`（及 `gitBranch`），写入 jsonl；
    - **Codex 源**：把 Codex 转写（`user_message` / `agent_message` 记录）转换成 Claude Code 的 `user` / `assistant` 记录，配新 session id，这样就能在 Claude Code 里恢复。工具调用与推理过程不迁移，只保留可读的对话文本；

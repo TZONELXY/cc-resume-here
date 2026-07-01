@@ -26,9 +26,9 @@ The usual workaround is three fiddly, error-prone steps:
 
 ## What it does
 
-1. **Pick a source** — a top-level selector offers **Claude Code** or **Codex** (Tab cycles, Space/Enter confirms).
-2. Scans sessions from the chosen source (`~/.claude/projects/*/` for Claude Code, `~/.codex/sessions/**/*.jsonl` for Codex).
-3. Lets you pick one interactively (via `fzf`, with a chat-style preview; falls back to a numbered list).
+1. Opens the session list directly (default source: **Claude Code**). The source picker is a button bar at the top of the list — press **Tab** to switch between **Claude Code** and **Codex**; the list reloads in place.
+2. Scans sessions from the active source (`~/.claude/projects/*/` for Claude Code, `~/.codex/sessions/**/*.jsonl` for Codex).
+3. Lets you pick one interactively (via `fzf`, with a chat-style preview; falls back to a numbered list — Claude Code only).
 4. **Forks / converts** the selected session into the target directory's Claude Code projects folder:
    - **Claude Code source**: generates a fresh session id, rewrites the internal `cwd` (and `gitBranch`), writes the jsonl there.
    - **Codex source**: converts the Codex transcript (`user_message` / `agent_message` records) into Claude Code `user` / `assistant` records with a fresh session id, so it can be resumed inside Claude Code. Tool calls and reasoning are dropped — only the readable conversation is carried over.
