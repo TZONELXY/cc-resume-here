@@ -14,10 +14,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -247,7 +248,7 @@ async function pickWithFzf(sessions) {
   const timeW = 16; // "YYYY-MM-DD HH:MM"
   const linesW = 11; // "%5d lines"
   const gaps = 2 + 2 + 2; // three "  " separators
-  const margin = 3; // fzf pointer/scrollbar gutter
+  const margin = 5; // list border + pointer/scrollbar gutter
   const avail = Math.max(40, termW - timeW - linesW - gaps - margin);
   const W_CWD = Math.max(18, Math.floor(avail * 0.42));
   const W_TITLE = Math.max(18, avail - W_CWD);
@@ -264,9 +265,9 @@ async function pickWithFzf(sessions) {
   // inside an fzf --preview string. fzf substitutes {6} with the file path
   // (auto-single-quote-escaped), which we pass as $1 to the script.
   const py = [
-    'import sys, json, shutil',
+    'import sys, json, os, shutil, unicodedata',
     'path = sys.argv[1]',
-    'cols = shutil.get_terminal_size((80, 24)).columns',
+    'cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or shutil.get_terminal_size((80, 24)).columns)',
     '',
     'RESET = "\\033[0m"',
     'DIM = "\\033[2m"',
@@ -278,8 +279,10 @@ async function pickWithFzf(sessions) {
     'def rule():',
     '    return DIM + ("─" * max(10, cols - 1)) + RESET',
     '',
+    'def cw(c):',
+    "    return 2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1",
     'def wrap(text, indent):',
-    '    width = max(20, cols - indent - 1)',
+    '    width = max(20, cols - indent - 2)',
     '    pad = " " * indent',
     '    out = []',
     '    for para in text.split(chr(10)):',
@@ -288,16 +291,13 @@ async function pickWithFzf(sessions) {
     '            continue',
     '        line = ""',
     '        ln = 0',
-    '        for word in para.split(" "):',
-    '            wl = len(word)',
-    '            if ln and ln + 1 + wl > width:',
+    '        for ch in para:',
+    '            w = cw(ch)',
+    '            if ln + w > width:',
     '                out.append(pad + line)',
-    '                line = word; ln = wl',
+    '                line = ch; ln = w',
     '            else:',
-    '                if line:',
-    '                    line += " " + word; ln += 1 + wl',
-    '                else:',
-    '                    line = word; ln = wl',
+    '                line += ch; ln += w',
     '        out.append(pad + line)',
     '    return chr(10).join(out)',
     '',
@@ -339,38 +339,97 @@ async function pickWithFzf(sessions) {
     '    msgs.append((t, body, tools))',
     '',
     'show = msgs[-40:] if len(msgs) > 40 else msgs',
+    'out = []',
     'if len(msgs) > len(show):',
-    '    print(DIM + "... (" + str(len(msgs) - len(show)) + " earlier messages)" + RESET)',
-    '    print()',
-    'for t, body, tools in show:',
+    '    out.append(DIM + "... (" + str(len(msgs) - len(show)) + " earlier messages)" + RESET)',
+    '    out.append("")',
+    'for idx, (t, body, tools) in enumerate(show):',
+    '    if idx > 0:',
+    '        out.append(rule())',
     '    if t == "user":',
-    '        print(CYAN + BOLD + "› User" + RESET)',
+    '        out.append(CYAN + BOLD + "› User" + RESET)',
     '    else:',
-    '        print(GREEN + BOLD + "● Assistant" + RESET)',
+    '        out.append(GREEN + BOLD + "● Assistant" + RESET)',
     '    if body:',
-    '        print(wrap(body, 2))',
+    '        out.extend(wrap(body, 2).split(chr(10)))',
     '    for name in tools:',
-    '        print(YELLOW + "  ⚒ " + name + RESET)',
-    '    print(rule())',
+    '        out.append(YELLOW + "  ⚒ " + name + RESET)',
+    '# No trailing rule: the last output line is real conversation text, so',
+    '# scrolling to the bottom lands the final message at the window edge.',
+    'sys.stdout.write(chr(10).join(out) + chr(10))',
+    '# Scroll bookkeeping: fzf clamps preview scroll at "last line reaches the',
+    '# top", which overscrolls into empty space. We clamp it ourselves instead,',
+    '# so write maxScroll (= total lines - window height) and reset the position',
+    '# counter. The down/up key binds read these to stop exactly at the bottom.',
+    'if len(sys.argv) > 3:',
+    '    try:',
+    '        h = int(os.environ.get("FZF_PREVIEW_LINES") or 0)',
+    '        maxs = max(0, len(out) - h)',
+    '        open(sys.argv[2], "w").write(str(maxs))',
+    '        open(sys.argv[3], "w").write("0")',
+    '    except Exception:',
+    '        pass',
   ].join('\n');
   const tmpPy = join(homedir(), '.cc-resume-here-preview.py');
   writeFileSync(tmpPy, py, 'utf8');
-  // {3} is the file path; fzf escapes it with single quotes. Pass as $1.
-  const preview = `python3 '${tmpPy}' {3}`;
+
+  // Two-mode interaction, since fzf has no native "preview focus". Three
+  // per-run state files coordinate it:
+  //   modeFile — exists ⇒ "preview mode" (arrows scroll the preview);
+  //              absent ⇒ "list mode" (arrows move the selection).
+  //   maxFile  — maxScroll for the current preview, written by the preview
+  //              script (= total lines − window height).
+  //   posFile  — the scroll offset we've tracked ourselves.
+  // Why we track scroll: fzf clamps preview-down at "last line reaches the
+  // TOP" of the window, not the bottom — so it always overscrolls into empty
+  // space (verified on fzf 0.73.1; independent of the `wrap` option). fzf
+  // exports no live scroll offset to key binds, so the down/up binds keep the
+  // count in posFile and stop emitting preview-down once it reaches maxFile.
+  const modeFile = join(tmpdir(), `cc-rh-mode-${process.pid}`);
+  const posFile = join(tmpdir(), `cc-rh-pos-${process.pid}`);
+  const maxFile = join(tmpdir(), `cc-rh-max-${process.pid}`);
+  const mf = `"${modeFile}"`;
+  const pf = `"${posFile}"`;
+  const xf = `"${maxFile}"`;
+  // {3} is the source jsonl path; $2/$3 are the max/pos state-file paths.
+  const preview = `python3 '${tmpPy}' {3} ${xf} ${pf}`;
+  // Both modes keep the preview bordered at the SAME size (rounded ⇄ bold), so
+  // the window height never changes — maxScroll stays valid and the layout
+  // doesn't reflow when focus moves. Bold border = preview focused.
+  const PV_ON = 'change-preview-window(down,65%,border-bold)';
+  const PV_OFF = 'change-preview-window(down,65%,border-rounded)';
+  const LABEL_ON = 'change-preview-label( Preview · ↑/↓ scroll · Esc: back )';
+  const LABEL_OFF = 'change-preview-label()';
+  // transform: uses ':' form (not '(...)') so parentheses/braces inside the
+  // emitted action string don't confuse fzf's bracket matching.
+  const down = `[ -f ${mf} ] && { p=$(cat ${pf} 2>/dev/null||echo 0); m=$(cat ${xf} 2>/dev/null||echo 0); if [ "$p" -lt "$m" ]; then echo $((p+1)) > ${pf}; echo preview-down; else echo ignore; fi; } || echo down`;
+  const up = `[ -f ${mf} ] && { p=$(cat ${pf} 2>/dev/null||echo 0); if [ "$p" -gt 0 ]; then echo $((p-1)) > ${pf}; echo preview-up; else echo ignore; fi; } || echo up`;
+  const binds = [
+    `--bind=start:execute-silent(rm -f ${mf}; echo 0 > ${pf})`,
+    `--bind=space:execute-silent(touch ${mf}; cp ${xf} ${pf} 2>/dev/null)+${PV_ON}+${LABEL_ON}+preview-bottom`,
+    `--bind=esc:transform:[ -f ${mf} ] && { rm -f ${mf}; echo '${PV_OFF}+${LABEL_OFF}'; } || echo abort`,
+    `--bind=up:transform:${up}`,
+    `--bind=down:transform:${down}`,
+    `--bind=pgup:transform:[ -f ${mf} ] && { echo 0 > ${pf}; echo preview-top; } || echo ignore`,
+    `--bind=pgdn:transform:[ -f ${mf} ] && { cp ${xf} ${pf} 2>/dev/null; echo preview-bottom; } || echo ignore`,
+  ];
   const r = spawn(
     'fzf',
     [
       `--delimiter=${TAB}`,
       '--with-nth=1',
-      '--header=Select a Claude Code session to fork into the current directory (Enter to confirm)',
+      '--header=Space: preview mode · ↑/↓: move / scroll · Esc: back / exit · Enter: fork',
       '--preview',
       preview,
-      // border-top: only a divider line, no side borders, so the preview's
-      // content spans the full width and aligns with the list above it.
-      '--preview-window=down:65%:wrap:border-top',
+      // Preview stays bordered in both modes (rounded when idle, bold when
+      // focused) so its height — and thus maxScroll — never changes.
+      '--preview-window=down:65%:border-rounded',
+      '--list-border=rounded',
+      '--list-label= Sessions ',
       '--no-border',
       '--layout=reverse',
       '--prompt=session> ',
+      ...binds,
     ],
     { stdio: ['pipe', 'pipe', 'inherit'] }
   );
@@ -380,6 +439,11 @@ async function pickWithFzf(sessions) {
     let out = '';
     r.stdout.on('data', (d) => (out += d.toString()));
     r.on('close', (code) => {
+      try {
+        rmSync(modeFile, { force: true });
+        rmSync(posFile, { force: true });
+        rmSync(maxFile, { force: true });
+      } catch {}
       if (code !== 0 || !out.trim()) return resolve(null);
       const sel = out.split('\n').filter(Boolean)[0];
       const fields = sel.split(TAB);
