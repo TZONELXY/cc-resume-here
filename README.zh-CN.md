@@ -26,14 +26,17 @@ Claude Code 把每个会话记录**按工作目录隔离**存放：
 
 ## 它做了什么
 
-1. 扫描 `~/.claude/projects/*/` 下的所有会话；
-2. 交互式选择一个（优先用 `fzf`，带对话风格预览；缺失时回退到编号列表）；
-3. **Fork** 选中的会话：生成新的 session id，把内部的 `cwd`（以及 `gitBranch`）改写为目标目录，写入目标目录对应的 projects 文件夹；
-4. 直接在该目录拉起 `claude --resume <新id>`。
+1. **选择来源** —— 顶部选择器提供 **Claude Code** 与 **Codex** 两个源（Tab 切换、Space/Enter 确认）；
+2. 扫描所选来源的会话（Claude Code 在 `~/.claude/projects/*/`，Codex 在 `~/.codex/sessions/**/*.jsonl`）；
+3. 交互式选择一个（优先用 `fzf`，带对话风格预览；缺失时回退到编号列表）；
+4. **Fork / 转换** 选中的会话到目标目录的 Claude Code projects 文件夹：
+   - **Claude Code 源**：生成新的 session id，改写内部 `cwd`（及 `gitBranch`），写入 jsonl；
+   - **Codex 源**：把 Codex 转写（`user_message` / `agent_message` 记录）转换成 Claude Code 的 `user` / `assistant` 记录，配新 session id，这样就能在 Claude Code 里恢复。工具调用与推理过程不迁移，只保留可读的对话文本；
+5. 直接在该目录拉起 `claude --resume <新id>`。
 
-如果选中的会话本来就属于目标目录，就无需 fork——直接原地恢复原会话（`claude --resume <原id>`），不做任何复制。
+如果选中的 Claude Code 会话本来就属于目标目录，就无需 fork——直接原地恢复原会话（`claude --resume <原id>`），不做任何复制。
 
-**原会话文件完全不动**——这是复制/fork，不是移动。源会话仍可正常使用。
+**原会话文件完全不动**——这是复制/fork（或格式转换），不是移动。源会话仍可正常使用。
 
 ## 环境要求
 

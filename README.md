@@ -26,14 +26,17 @@ The usual workaround is three fiddly, error-prone steps:
 
 ## What it does
 
-1. Scans every session under `~/.claude/projects/*/`.
-2. Lets you pick one interactively (via `fzf`, with a chat-style preview; falls back to a numbered list).
-3. **Forks** the selected session: generates a fresh session id, rewrites the internal `cwd` (and `gitBranch`) to the target directory, and writes it into the target directory's projects folder.
-4. Launches `claude --resume <newId>` right there.
+1. **Pick a source** — a top-level selector offers **Claude Code** or **Codex** (Tab cycles, Space/Enter confirms).
+2. Scans sessions from the chosen source (`~/.claude/projects/*/` for Claude Code, `~/.codex/sessions/**/*.jsonl` for Codex).
+3. Lets you pick one interactively (via `fzf`, with a chat-style preview; falls back to a numbered list).
+4. **Forks / converts** the selected session into the target directory's Claude Code projects folder:
+   - **Claude Code source**: generates a fresh session id, rewrites the internal `cwd` (and `gitBranch`), writes the jsonl there.
+   - **Codex source**: converts the Codex transcript (`user_message` / `agent_message` records) into Claude Code `user` / `assistant` records with a fresh session id, so it can be resumed inside Claude Code. Tool calls and reasoning are dropped — only the readable conversation is carried over.
+5. Launches `claude --resume <newId>` right there.
 
-If the selected session already belongs to the target directory, there's nothing to fork — it resumes the original session in place (`claude --resume <originalId>`), no copy made.
+If a Claude Code session already belongs to the target directory, there's nothing to fork — it resumes the original session in place (`claude --resume <originalId>`), no copy made.
 
-The **original session file is never touched** — this is a copy/fork, not a move. Your source session stays fully usable.
+The **original session file is never touched** — this is a copy/fork (or format conversion), not a move. Your source session stays fully usable.
 
 ## Requirements
 

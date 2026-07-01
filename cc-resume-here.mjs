@@ -24,6 +24,7 @@ import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 const PROJECTS_ROOT = join(homedir(), '.claude', 'projects');
+const CODEX_SESSIONS_ROOT = join(homedir(), '.codex', 'sessions');
 
 // Escape a directory path to the folder name Claude Code uses.
 // Verified against real ~/.claude/projects entries: every non-alphanumeric
@@ -236,6 +237,201 @@ async function scanAllSessions() {
   return results;
 }
 
+// --- Codex (OpenAI Codex CLI) session support ---
+// Codex stores sessions under ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
+// Each line is {timestamp, type, payload}. Conversation text lives in
+// event_msg records with payload.type = "user_message" | "agent_message"
+// (payload.message is the text). session_meta (first line) carries cwd/id.
+
+function scanCodexSession(filePath) {
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+
+  const src = readFileSync(filePath, 'utf8');
+  const lines = src.split('\n');
+  let cwd = null;
+  let id = null;
+  let firstUserPrompt = null;
+  let msgCount = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i === lines.length - 1 && line === '') break;
+    if (!line.trim()) continue;
+    let d;
+    try {
+      d = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!d || typeof d !== 'object') continue;
+    const t = d.type;
+    const p = d.payload;
+    if (t === 'session_meta' && p && typeof p === 'object') {
+      cwd = cwd || p.cwd;
+      id = id || p.id || p.session_id;
+    } else if (t === 'event_msg' && p && typeof p === 'object') {
+      if (p.type === 'user_message' && typeof p.message === 'string') {
+        msgCount++;
+        if (!firstUserPrompt) firstUserPrompt = p.message;
+      } else if (p.type === 'agent_message' && typeof p.message === 'string') {
+        msgCount++;
+      }
+    }
+  }
+
+  return {
+    id: id || basename(filePath).replace(/\.jsonl$/, ''),
+    file: filePath,
+    origCwd: cwd || '(unknown)',
+    mtimeMs: st.mtimeMs,
+    lineCount: msgCount,
+    title: truncate(firstUserPrompt || '(no prompt)', 70),
+    source: 'codex',
+  };
+}
+
+async function scanAllCodexSessions() {
+  if (!existsSync(CODEX_SESSIONS_ROOT)) return [];
+  const files = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && ent.name.endsWith('.jsonl')) files.push(full);
+    }
+  };
+  walk(CODEX_SESSIONS_ROOT);
+  const results = (await mapLimit(files, 16, scanCodexSession)).filter(Boolean);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results;
+}
+
+// Convert a Codex session jsonl into a Claude Code session jsonl in the target
+// directory's projects folder, with a fresh session id. Only conversation text
+// (user_message / agent_message) is carried over; tool calls, reasoning, and
+// turn_context are dropped — the goal is a readable, resumable conversation,
+// not a byte-faithful migration. uuid/parentUuid chain the messages so CC can
+// walk the tree.
+function convertCodexToCC(srcFile, targetDir, newId, newBranch) {
+  const targetFolder = join(PROJECTS_ROOT, escapeDir(targetDir));
+  mkdirSync(targetFolder, { recursive: true });
+  const destFile = join(targetFolder, `${newId}.jsonl`);
+
+  const src = readFileSync(srcFile, 'utf8');
+  const lines = src.split('\n');
+  const out = [];
+  let parentUuid = null;
+  let wroteAny = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i === lines.length - 1 && line === '') break;
+    if (!line.trim()) continue;
+    let d;
+    try {
+      d = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!d || typeof d !== 'object') continue;
+    if (d.type !== 'event_msg') continue;
+    const p = d.payload;
+    if (!p || typeof p !== 'object') continue;
+    let role = null;
+    let text = null;
+    if (p.type === 'user_message' && typeof p.message === 'string') {
+      role = 'user';
+      text = p.message;
+    } else if (p.type === 'agent_message' && typeof p.message === 'string') {
+      role = 'assistant';
+      text = p.message;
+    } else {
+      continue;
+    }
+    const uuid = randomUUID();
+    const rec = {
+      parentUuid,
+      isSidechain: false,
+      type: role,
+      message: { role, content: [{ type: 'text', text }] },
+      uuid,
+      timestamp: d.timestamp || new Date().toISOString(),
+      cwd: targetDir,
+      sessionId: newId,
+      version: '2.0.0',
+      gitBranch: newBranch || undefined,
+    };
+    if (!newBranch) delete rec.gitBranch;
+    out.push(JSON.stringify(rec));
+    parentUuid = uuid;
+    wroteAny = true;
+  }
+
+  if (!wroteAny) return null;
+  writeFileSync(destFile, out.join('\n') + '\n', 'utf8');
+  return destFile;
+}
+
+// First-screen source picker: "Claude Code" vs "Codex". Tab cycles focus,
+// Space (or Enter) confirms. Falls back to a numbered prompt when fzf is
+// unavailable.
+async function pickMode() {
+  const options = [
+    { key: 'claude', label: 'Claude Code' },
+    { key: 'codex', label: 'Codex' },
+  ];
+  if (!hasBin('fzf')) {
+    console.error('\nSelect source:');
+    options.forEach((o, i) => console.error(`  ${i + 1}. ${o.label}`));
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    return new Promise((resolve) => {
+      rl.question('\nEnter number (blank=Claude Code): ', (ans) => {
+        rl.close();
+        const n = parseInt(ans.trim(), 10);
+        if (Number.isNaN(n) || n < 1 || n > options.length) return resolve('claude');
+        resolve(options[n - 1].key);
+      });
+    });
+  }
+  const r = spawn(
+    'fzf',
+    [
+      '--header=Select source · Tab: switch · Space/Enter: select',
+      '--layout=reverse',
+      '--prompt=source> ',
+      '--no-border',
+      // Tab moves down, Shift-Tab moves up; Space accepts (like Enter).
+      '--bind=tab:down',
+      '--bind=btab:up',
+      '--bind=space:accept',
+    ],
+    { stdio: ['pipe', 'pipe', 'inherit'] }
+  );
+  r.stdin.write(options.map((o) => o.label).join('\n'));
+  r.stdin.end();
+  return new Promise((resolve) => {
+    let out = '';
+    r.stdout.on('data', (d) => (out += d.toString()));
+    r.on('close', () => {
+      const sel = out.split('\n').filter(Boolean)[0];
+      const found = options.find((o) => o.label === sel);
+      resolve(found ? found.key : 'claude');
+    });
+  });
+}
+
 async function pickWithFzf(sessions) {
   // We pre-align the visible columns into ONE display field (field 1) using
   // display-width-aware padding, so CJK/emoji titles stay aligned. id and file
@@ -314,29 +510,42 @@ async function pickWithFzf(sessions) {
     '    except Exception:',
     '        continue',
     '    t = d.get("type", "")',
-    '    if t not in ("user", "assistant"):',
+    '    # Claude Code records: type in ("user","assistant") with message.content.',
+    '    if t in ("user", "assistant"):',
+    '        m = d.get("message", {})',
+    '        c = m.get("content", "") if isinstance(m, dict) else ""',
+    '        texts = []',
+    '        tools = []',
+    '        if isinstance(c, list):',
+    '            for b in c:',
+    '                if not isinstance(b, dict):',
+    '                    continue',
+    '                bt = b.get("type")',
+    '                if bt == "text" and b.get("text"):',
+    '                    texts.append(b["text"])',
+    '                elif bt == "tool_use":',
+    '                    tools.append(b.get("name", "tool"))',
+    '                elif bt == "tool_result":',
+    '                    tools.append("result")',
+    '        elif isinstance(c, str):',
+    '            texts.append(c)',
+    '        body = chr(10).join(x for x in texts if x).strip()',
+    '        if not body and not tools:',
+    '            continue',
+    '        msgs.append((t, body, tools))',
     '        continue',
-    '    m = d.get("message", {})',
-    '    c = m.get("content", "") if isinstance(m, dict) else ""',
-    '    texts = []',
-    '    tools = []',
-    '    if isinstance(c, list):',
-    '        for b in c:',
-    '            if not isinstance(b, dict):',
-    '                continue',
-    '            bt = b.get("type")',
-    '            if bt == "text" and b.get("text"):',
-    '                texts.append(b["text"])',
-    '            elif bt == "tool_use":',
-    '                tools.append(b.get("name", "tool"))',
-    '            elif bt == "tool_result":',
-    '                tools.append("result")',
-    '    elif isinstance(c, str):',
-    '        texts.append(c)',
-    '    body = chr(10).join(x for x in texts if x).strip()',
-    '    if not body and not tools:',
-    '        continue',
-    '    msgs.append((t, body, tools))',
+    '    # Codex records: type == "event_msg", payload.type in',
+    '    # ("user_message","agent_message"), payload.message is the text.',
+    '    if t == "event_msg":',
+    '        p = d.get("payload", {})',
+    '        if not isinstance(p, dict):',
+    '            continue',
+    '        pt = p.get("type", "")',
+    '        msg = p.get("message", "")',
+    '        if pt == "user_message" and isinstance(msg, str) and msg.strip():',
+    '            msgs.append(("user", msg.strip(), []))',
+    '        elif pt == "agent_message" and isinstance(msg, str) and msg.strip():',
+    '            msgs.append(("assistant", msg.strip(), []))',
     '',
     'show = msgs[-40:] if len(msgs) > 40 else msgs',
     'out = []',
@@ -541,10 +750,18 @@ async function main() {
   }
 
   console.error(`Target directory: ${targetDir}`);
-  console.error(`Scanning ${PROJECTS_ROOT} for sessions ...`);
-  const sessions = await scanAllSessions();
+
+  const mode = await pickMode();
+  const isCodex = mode === 'codex';
+
+  if (isCodex) {
+    console.error(`Scanning ${CODEX_SESSIONS_ROOT} for Codex sessions ...`);
+  } else {
+    console.error(`Scanning ${PROJECTS_ROOT} for sessions ...`);
+  }
+  const sessions = isCodex ? await scanAllCodexSessions() : await scanAllSessions();
   if (sessions.length === 0) {
-    console.error('No sessions found under ~/.claude/projects/');
+    console.error(isCodex ? 'No Codex sessions found under ~/.codex/sessions/' : 'No sessions found under ~/.claude/projects/');
     process.exit(1);
   }
   console.error(`Found ${sessions.length} session(s).`);
@@ -555,34 +772,53 @@ async function main() {
     return;
   }
 
-  // If the session already belongs to the target directory, its jsonl is
-  // already in that directory's projects folder — `claude --resume` will find
-  // it there. Skip the fork entirely and resume the original id in place.
-  const sameDir = picked.origCwd && resolve(picked.origCwd) === targetDir;
-
   let resumeId;
-  if (sameDir) {
-    resumeId = picked.id;
-    console.error('');
-    console.error('Session already lives in the target directory — resuming in place (no fork):');
-    console.error(`  source : ${picked.file}`);
-    console.error(`  target : ${targetDir}`);
-    console.error(`  id     : ${resumeId} (${picked.lineCount} lines)`);
-  } else {
+  if (isCodex) {
+    // Codex sessions always need conversion into the CC projects folder.
     const newId = randomUUID();
     const newBranch = gitBranchOf(targetDir);
-
     console.error('');
-    console.error('Forking session:');
+    console.error('Converting Codex session → Claude Code:');
     console.error(`  source : ${picked.file}`);
-    console.error(`  orig   : cwd=${picked.origCwd} (${picked.lineCount} lines)`);
+    console.error(`  orig   : cwd=${picked.origCwd} (${picked.lineCount} msgs)`);
     console.error(`  target : ${targetDir}`);
     console.error(`  git    : ${newBranch || '(not a git repo)'}`);
     console.error(`  new id : ${newId}`);
-
-    const destFile = forkSession(picked.file, targetDir, newId, newBranch);
+    const destFile = convertCodexToCC(picked.file, targetDir, newId, newBranch);
+    if (!destFile) {
+      console.error('No conversation messages found in this Codex session — nothing to convert.');
+      process.exit(1);
+    }
     console.error(`  written: ${destFile}`);
     resumeId = newId;
+  } else {
+    // If the session already belongs to the target directory, its jsonl is
+    // already in that directory's projects folder — `claude --resume` will find
+    // it there. Skip the fork entirely and resume the original id in place.
+    const sameDir = picked.origCwd && resolve(picked.origCwd) === targetDir;
+    if (sameDir) {
+      resumeId = picked.id;
+      console.error('');
+      console.error('Session already lives in the target directory — resuming in place (no fork):');
+      console.error(`  source : ${picked.file}`);
+      console.error(`  target : ${targetDir}`);
+      console.error(`  id     : ${resumeId} (${picked.lineCount} lines)`);
+    } else {
+      const newId = randomUUID();
+      const newBranch = gitBranchOf(targetDir);
+
+      console.error('');
+      console.error('Forking session:');
+      console.error(`  source : ${picked.file}`);
+      console.error(`  orig   : cwd=${picked.origCwd} (${picked.lineCount} lines)`);
+      console.error(`  target : ${targetDir}`);
+      console.error(`  git    : ${newBranch || '(not a git repo)'}`);
+      console.error(`  new id : ${newId}`);
+
+      const destFile = forkSession(picked.file, targetDir, newId, newBranch);
+      console.error(`  written: ${destFile}`);
+      resumeId = newId;
+    }
   }
 
   const resumeArgs = ['--resume', resumeId, ...args.claudeArgs];
