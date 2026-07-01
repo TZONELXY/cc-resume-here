@@ -596,14 +596,21 @@ async function pickWithFzf() {
   const up = `[ -f ${mf} ] && { p=$(cat ${pf} 2>/dev/null||echo 0); if [ "$p" -gt 0 ]; then echo $((p-1)) > ${pf}; echo preview-up; else echo ignore; fi; } || echo up`;
   // Tab toggles the source: flip the state file, then swap the header/prompt
   // and reload the list from the --list subcommand (which reads that file).
-  // fzf has no real "button bar"; the header line stands in for it, with ▶
-  // marking the active source. Single-line header (labels + key hints) so
-  // change-header can replace it atomically without multi-line parsing.
+  // The header doubles as a button bar: the active source is rendered in
+  // reverse-video + bold, the inactive one in dim — no ▶ marker. ANSI escapes
+  // pass through fzf's change-header arg fine (they contain no ()+ chars).
   const sf = `"${sourceFile}"`;
   const scriptPath = process.argv[1];
-  const HINT = 'Tab: switch source · Space: preview mode · ↑/↓: move / scroll · Esc: back / exit · Enter: fork';
-  const HDR_CLAUDE = `  ▶ Claude Code      Codex    ·  ${HINT}`;
-  const HDR_CODEX = `    Claude Code    ▶ Codex    ·  ${HINT}`;
+  const ESC = '\x1b';
+  const R = `${ESC}[7m${ESC}[1m`;   // reverse + bold
+  const D = `${ESC}[2m`;            // dim
+  const X = `${ESC}[0m`;            // reset
+  const SEP = '  ';
+  const BTN_CLAUDE = (on) => (on ? R : D) + ' Claude Code ' + X;
+  const BTN_CODEX = (on) => (on ? R : D) + ' Codex ' + X;
+  const HINT = `${D}Tab: switch source · Space: preview mode · ↑/↓: move / scroll · Esc: back / exit · Enter: fork${X}`;
+  const HDR_CLAUDE = `${BTN_CLAUDE(true)}${SEP}${BTN_CODEX(false)}  ${HINT}`;
+  const HDR_CODEX = `${BTN_CLAUDE(false)}${SEP}${BTN_CODEX(true)}  ${HINT}`;
   const tab = `cur=$(cat ${sf} 2>/dev/null||echo claude); if [ "$cur" = "claude" ]; then echo codex > ${sf}; echo "change-header(${HDR_CODEX})+change-prompt(codex> )+reload(node \\"${scriptPath}\\" --list)"; else echo claude > ${sf}; echo "change-header(${HDR_CLAUDE})+change-prompt(claude> )+reload(node \\"${scriptPath}\\" --list)"; fi`;
   const binds = [
     `--bind=start:execute-silent(rm -f ${mf}; echo 0 > ${pf})`,
