@@ -552,21 +552,37 @@ async function main() {
     return;
   }
 
-  const newId = randomUUID();
-  const newBranch = gitBranchOf(targetDir);
+  // If the session already belongs to the target directory, its jsonl is
+  // already in that directory's projects folder — `claude --resume` will find
+  // it there. Skip the fork entirely and resume the original id in place.
+  const sameDir = picked.origCwd && resolve(picked.origCwd) === targetDir;
 
-  console.error('');
-  console.error('Forking session:');
-  console.error(`  source : ${picked.file}`);
-  console.error(`  orig   : cwd=${picked.origCwd} (${picked.lineCount} lines)`);
-  console.error(`  target : ${targetDir}`);
-  console.error(`  git    : ${newBranch || '(not a git repo)'}`);
-  console.error(`  new id : ${newId}`);
+  let resumeId;
+  if (sameDir) {
+    resumeId = picked.id;
+    console.error('');
+    console.error('Session already lives in the target directory — resuming in place (no fork):');
+    console.error(`  source : ${picked.file}`);
+    console.error(`  target : ${targetDir}`);
+    console.error(`  id     : ${resumeId} (${picked.lineCount} lines)`);
+  } else {
+    const newId = randomUUID();
+    const newBranch = gitBranchOf(targetDir);
 
-  const destFile = forkSession(picked.file, targetDir, newId, newBranch);
-  console.error(`  written: ${destFile}`);
+    console.error('');
+    console.error('Forking session:');
+    console.error(`  source : ${picked.file}`);
+    console.error(`  orig   : cwd=${picked.origCwd} (${picked.lineCount} lines)`);
+    console.error(`  target : ${targetDir}`);
+    console.error(`  git    : ${newBranch || '(not a git repo)'}`);
+    console.error(`  new id : ${newId}`);
 
-  const resumeArgs = ['--resume', newId, ...args.claudeArgs];
+    const destFile = forkSession(picked.file, targetDir, newId, newBranch);
+    console.error(`  written: ${destFile}`);
+    resumeId = newId;
+  }
+
+  const resumeArgs = ['--resume', resumeId, ...args.claudeArgs];
   const cmdStr = `claude ${resumeArgs.join(' ')}`;
 
   if (args.dryRun) {

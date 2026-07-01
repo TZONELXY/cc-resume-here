@@ -31,6 +31,8 @@ The usual workaround is three fiddly, error-prone steps:
 3. **Forks** the selected session: generates a fresh session id, rewrites the internal `cwd` (and `gitBranch`) to the target directory, and writes it into the target directory's projects folder.
 4. Launches `claude --resume <newId>` right there.
 
+If the selected session already belongs to the target directory, there's nothing to fork — it resumes the original session in place (`claude --resume <originalId>`), no copy made.
+
 The **original session file is never touched** — this is a copy/fork, not a move. Your source session stays fully usable.
 
 ## Requirements
